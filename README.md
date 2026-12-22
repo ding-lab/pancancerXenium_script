@@ -49,6 +49,7 @@ Tumor side of the tissue interface is `dist_iface_um <= 0` (negative inside the 
 
 | Script | What it does |
 |---|---|
+| `Xenium_deseq2.py` | Pseudobulk DESeq2 tumor marker discovery. For each cancer type, tumor cells are compared with cancer-specific normal cells and with every other cell type |
 | `Step1_marker_neighborhood_immune.py` | Spearman tests of tumor-marker expression versus immune-cell fraction within a fixed radius, at sample level and at tumor-cell level. |
 | `Step2_plot_marker_neighborhood_immune_heatmap.R` | Heat map of those associations. |
 | `Hetexp_hotsplot_loop.py` | Hotspot spatial modules on tumor cells. Cell types come from the annotation CSV. Genes are limited to the shared panel. |
