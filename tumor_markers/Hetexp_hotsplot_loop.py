@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Hotspot on tumor cells from every non-lymph-node Xenium sample.
+"""Run Hotspot in physical Xenium coordinates on tumor cells from every non-lymph-node Xenium sample.
 
 Cell types are always taken from ``<CANCER>_cell_annotations.csv`` rather than
 from h5ad.obs. Genes are restricted to ``shared.genepanel.tsv`` before Hotspot.
@@ -25,7 +25,7 @@ ROOT = Path(
 )
 ANALYSIS_DIR = ROOT / "01_analysis" / "00_tumor_gene_module"
 PANEL_FILE = ROOT / "shared.genepanel.tsv"
-OUT_ROOT = ANALYSIS_DIR / "hotspot_tumor_all_cancers_shared_panel"
+OUT_ROOT = Path(__file__).resolve().parent / "hotspot_shared_panel_xy"
 EXCLUDED_DIRECTORIES = {"Lymph_nodes", "01_analysis"}
 
 # Override default <CANCER>_cell_annotations.csv for specific cancer types.
@@ -59,6 +59,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--neighbors", type=int, default=30)
     parser.add_argument("--jobs", type=int, default=16)
     parser.add_argument("--out-root", type=Path, default=OUT_ROOT)
+    parser.add_argument("--autocorr-only", action="store_true")
     return parser.parse_args()
 
 
@@ -183,6 +184,10 @@ def load_sample_annotation(
         )
     else:
         annotation = annotation.rename(columns={schema["cell_id"]: "cell_id"})
+    for key in ("annotation_barcode", "cell_id"):
+        dup = annotation[annotation.duplicated(key, keep=False)]
+        if len(dup) and (dup.groupby(key)["cell_type"].nunique() > 1).any():
+            raise ValueError(f"Conflicting cell types for {key} in {sample}")
     return annotation[["annotation_barcode", "cell_id", "cell_type"]].drop_duplicates(
         subset=["annotation_barcode"]
     )
@@ -200,6 +205,9 @@ def attach_annotation(
 
     full_labels = pd.Series(obs_names.map(full_map), index=adata.obs_names)
     local_labels = pd.Series(obs_names.map(local_map), index=adata.obs_names)
+    both = full_labels.notna() & local_labels.notna()
+    if not obs_names.is_unique or (full_labels[both] != local_labels[both]).any():
+        raise ValueError("Ambiguous cell mapping")
     if full_labels.notna().sum() >= local_labels.notna().sum():
         labels, match_key = full_labels, "annotation_barcode"
     else:
@@ -239,9 +247,8 @@ def remove_zero_variance_genes(
 ) -> sc.AnnData:
     matrix = matrix_for_layer(adata, layer_key)
     if sparse.issparse(matrix):
-        mean = np.asarray(matrix.mean(axis=0)).ravel()
-        mean_sq = np.asarray(matrix.power(2).mean(axis=0)).ravel()
-        variance = mean_sq - mean**2
+        variable = matrix.max(axis=0).toarray().ravel() != matrix.min(axis=0).toarray().ravel()
+        return adata[:, variable].copy()
     else:
         variance = np.var(np.asarray(matrix), axis=0)
     return adata[:, variance > 0].copy()
@@ -264,46 +271,79 @@ def run_hotspot(
     neighbors: int,
     jobs: int,
     metadata: dict[str, object],
+    autocorr_only: bool,
 ) -> None:
     out_dir = out_root / cancer / sample
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    sc.pp.filter_genes(adata_sub, min_cells=min_cells_per_gene)
-    layer_key = "counts" if "counts" in adata_sub.layers else None
+    if "counts" not in adata_sub.layers:
+        raise ValueError("Missing raw counts")
+    layer_key = "counts"
+    mat = adata_sub.layers[layer_key]
+    vals = mat.data if sparse.issparse(mat) else np.asarray(mat)
+    if not (np.isfinite(vals).all() and np.all(vals >= 0) and np.all(vals == np.rint(vals))):
+        raise ValueError("Counts must be finite nonnegative integers")
+    detected = np.asarray((mat > 0).sum(axis=0)).ravel()
+    adata_sub = adata_sub[:, detected >= min_cells_per_gene].copy()
+    del mat, vals
     adata_sub = remove_zero_variance_genes(adata_sub, layer_key)
     if adata_sub.n_vars < 2:
         raise RuntimeError(f"Only {adata_sub.n_vars} variable panel genes remain.")
     calculate_total_counts(adata_sub, layer_key)
 
-    n_comps = min(50, adata_sub.n_obs - 1, adata_sub.n_vars - 1)
-    if n_comps < 2:
-        raise RuntimeError("Too few tumor cells or genes for PCA.")
-    sc.tl.pca(adata_sub, n_comps=n_comps)
+    ok = adata_sub.obs["total_counts"].values > 0
+    metadata["n_zero_panel_depth"] = int((~ok).sum())
+    if not ok.all():
+        adata_sub = adata_sub[ok].copy()
+        adata_sub = remove_zero_variance_genes(adata_sub, layer_key)
+        calculate_total_counts(adata_sub, layer_key)
+    if adata_sub.n_obs < metadata["min_tumor_cells"]:
+        raise RuntimeError("Insufficient tumor cells after panel-depth QC")
+    if "spatial" not in adata_sub.obsm:
+        raise ValueError("Missing Xenium spatial coordinates")
+    xy = np.asarray(adata_sub.obsm["spatial"], dtype=float)
+    if xy.shape != (adata_sub.n_obs, 2) or not np.isfinite(xy).all() or np.ptp(xy,axis=0).min() <= 0:
+        raise ValueError("Invalid physical coordinates")
+    if not adata_sub.var_names.is_unique:
+        raise ValueError("Duplicate gene symbols")
+    adata_sub.obsm["spatial"] = xy
+    metadata["n_tumor_analyzed"] = int(len(xy))
+    metadata["annotation_coverage"] = metadata["n_cells_matched_to_external_annotation"] / metadata["n_h5ad_cells"]
+    if sparse.issparse(adata_sub.layers[layer_key]):
+        adata_sub.layers[layer_key] = adata_sub.layers[layer_key].tocsc()
 
     hs = hotspot.Hotspot(
         adata_sub,
         layer_key=layer_key,
         model="danb",
-        latent_obsm_key="X_pca",
+        latent_obsm_key="spatial",
         umi_counts_obs_key="total_counts",
     )
     n_neighbors = min(neighbors, adata_sub.n_obs - 1)
-    hs.create_knn_graph(weighted_graph=False, n_neighbors=n_neighbors)
+    hs.create_knn_graph(weighted_graph=False, n_neighbors=n_neighbors, approx_neighbors=False)
+    dist = np.linalg.norm(xy - xy[hs.neighbors.values[:, -1]], axis=1)
+    metadata["median_last_neighbor_distance"] = float(np.median(dist))
 
     hs_results = hs.compute_autocorrelations(jobs=jobs)
-    hs_results.to_csv(out_dir / f"{sample}_hotspot_autocorrelations.tsv", sep="\t")
+    metadata["approx_neighbors"] = False
+    metadata["model"] = "danb"
 
-    sig_genes = hs_results.loc[hs_results["FDR"] < 0.05].index.tolist()[:1500]
+    if not np.isfinite(hs_results[["C","Z","FDR"]]).all().all():
+        raise ValueError("Non-finite Hotspot results")
+    hs_results.to_csv(out_dir / f"{sample}_hotspot_autocorrelations.tsv", sep="\t")
+    significant = hs_results.loc[hs_results["FDR"] < 0.05]
+    sig_genes = significant.nlargest(1500, "Z").index.tolist()
     metadata.update(
         {
             "n_panel_genes_after_filtering": int(adata_sub.n_vars),
-            "n_significant_hotspot_genes": len(sig_genes),
+            "n_significant_hotspot_genes": int(len(significant)),
+            "n_selected_for_modules": 0 if autocorr_only or len(sig_genes) < 15 else len(sig_genes),
             "layer_used": layer_key or "X",
-            "latent_space": "X_pca",
+            "latent_space": "spatial",
             "n_neighbors": int(n_neighbors),
         }
     )
-    if len(sig_genes) >= 15:
+    if not autocorr_only and len(sig_genes) >= 15:
         hs.compute_local_correlations(sig_genes, jobs=jobs)
         modules = hs.create_modules(
             min_gene_threshold=15,
@@ -356,6 +396,8 @@ def run_sample(args: argparse.Namespace) -> None:
         na=False,
         regex=True,
     )
+    if n_annotated == 0:
+        raise RuntimeError("No annotations matched the observation identifiers")
     n_tumor = int(tumor_mask.sum())
     if n_tumor < args.min_tumor_cells:
         out_dir = args.out_root / args.cancer / args.sample
@@ -405,6 +447,8 @@ def run_sample(args: argparse.Namespace) -> None:
         "n_cells_matched_to_external_annotation": n_annotated,
         "n_tumor_cells": n_tumor,
         "tumor_regex": args.tumor_regex,
+        "min_tumor_cells": args.min_tumor_cells,
+        "tumor_labels": adata_sub.obs["cell_type_external"].value_counts().to_dict(),
         "n_shared_panel_genes_before_expression_filter": int(adata_sub.n_vars),
     }
     if args.cancer in ANNOTATION_OVERRIDES and args.annotation_path is None:
@@ -418,11 +462,14 @@ def run_sample(args: argparse.Namespace) -> None:
         args.neighbors,
         args.jobs,
         metadata,
+        args.autocorr_only,
     )
 
 
 def main() -> None:
     args = parse_args()
+    if args.out_root.resolve() == (ANALYSIS_DIR / "hotspot_tumor_all_cancers_shared_panel").resolve():
+        raise ValueError("Choose a new output directory for physical-coordinate results")
     if args.write_task_list is not None:
         write_task_list(args.write_task_list)
         return
